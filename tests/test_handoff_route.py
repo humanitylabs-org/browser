@@ -44,6 +44,48 @@ class RouteTests(unittest.TestCase):
             f["up_addr"]()
             self.assertEqual(hosts, ["browser-engine"])
 
+    def _grants(self, f):
+        import hashlib, json, tempfile
+        path = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+        json.dump({"incoming": [{"from": "wizard-social", "sha256": hashlib.sha256(b"k" * 64).hexdigest()}]}, path)
+        path.close()
+        f["GRANTS_FILE"] = path.name
+        self.addCleanup(__import__("os").unlink, path.name)
+
+    def test_apps_need_their_grant_and_never_come_through_the_gateway(self):
+        f = load_front()
+        self._grants(f)
+        r = f["ROUTE"]("POST", "/consumer/v1/handoff", {"x-wizard-grant": "k" * 64, "x-forwarded-for": "100.64.0.2"})
+        self.assertEqual(r[:2], ("respond", 403))
+        r = f["ROUTE"]("POST", "/consumer/v1/handoff", {"x-wizard-grant": "k" * 64, "cookie": "a=b"})
+        self.assertEqual(r[:2], ("respond", 403))
+        r = f["ROUTE"]("POST", "/consumer/v1/handoff", {"x-wizard-grant": "x" * 64})
+        self.assertEqual(r[:2], ("respond", 401))
+        r = f["ROUTE"]("POST", "/consumer/v1/handoff", {"x-wizard-grant": "k" * 64})
+        self.assertEqual(r[0], "body")
+
+    def test_an_app_reads_only_sites_it_asked_the_owner_to_sign_in_to(self):
+        f = load_front()
+        self._grants(f)
+        f["HANDOFF"].clear()
+        f["start_handoff"] = lambda **k: {"handoff_path": "/handoff/#t", "handoff_url": "/browser/handoff/#t", "session_id": "s"}
+        read = f["ROUTE"]("POST", "/consumer/v1/read", {"x-wizard-grant": "k" * 64})[1]
+        self.assertEqual(read(b'{"url": "https://www.instagram.com/me/following/"}')[:2], ("respond", 403))
+        start = f["ROUTE"]("POST", "/consumer/v1/handoff", {"x-wizard-grant": "k" * 64})[1]
+        r = start(b'{"url": "https://www.instagram.com/accounts/login/", "reason": "Sign in to Instagram"}')
+        self.assertEqual((r[1], r[2]["url"]), (200, "/browser/handoff/#t"))
+        f["read_signed_in_page"] = lambda url, **k: {"url": url, "links": []}
+        self.assertEqual(read(b'{"url": "https://www.instagram.com/me/following/"}')[1], 200)
+        self.assertEqual(read(b'{"url": "https://mail.example.com/"}')[1], 403)
+        self.assertEqual(read(b'{"url": "file:///etc/passwd"}')[1], 400)
+
+    def test_an_app_waits_while_someone_else_hands_off(self):
+        f = self.f  # setUp opened an agent's handoff here
+        self._grants(f)
+        f["start_handoff"] = lambda **k: self.fail("must not replace another handoff")
+        start = f["ROUTE"]("POST", "/consumer/v1/handoff", {"x-wizard-grant": "k" * 64})[1]
+        self.assertEqual(start(b'{"url": "https://www.tiktok.com/login"}')[1], 409)  # setUp's agent handoff is open
+
     def test_devtools_passes_through_for_direct_callers(self):
         self.assertIsNone(self.route("GET", "/json/version", {"host": "127.0.0.1:8793"}))
         self.assertIsNone(self.route("GET", "/devtools/browser/x", {"host": "172.18.0.4:9222", "upgrade": "websocket"}))

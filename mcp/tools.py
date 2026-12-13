@@ -409,9 +409,103 @@ def _authorized(headers):
     return bool(h) and hmac.compare_digest(_cookie_token(headers).encode(), h["token"].encode())
 
 
+# ---- the same handoff for other Wizard apps (Wizard Social's Connect screen) ----
+# An app that `uses: [browser]` calls these on the app network with its App Manager grant (X-Wizard-Grant, hashed in
+# /wizard/grants.json `incoming`). It may only open a sign-in on a site and later read pages on that same site.
+CONSUMER = "/consumer/v1/"
+GRANTS_FILE = os.environ.get("WIZARD_GRANTS_FILE", "/wizard/grants.json")
+CONSUMER_SITES = {}  # caller app id -> sites it asked the owner to sign in to
+
+
+def _grant_caller(token):
+    if not token or len(token) > 256:
+        return None
+    try:
+        with open(GRANTS_FILE, "rb") as f:
+            doc = json.loads(f.read(256 * 1024))
+    except (OSError, ValueError):
+        return None
+    import hashlib
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    for row in (doc.get("incoming") if isinstance(doc, dict) else None) or []:
+        if isinstance(row, dict) and hmac.compare_digest(str(row.get("sha256", "")), digest) \
+                and re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", str(row.get("from", ""))):
+            return row["from"]
+    return None
+
+
+def _site(url):
+    host = (urllib.parse.urlparse(str(url)).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _json_body(body):
+    try:
+        d = json.loads(body or b"{}")
+    except ValueError:
+        raise ValueError("send JSON")
+    if not isinstance(d, dict):
+        raise ValueError("send a JSON object")
+    return d
+
+
+def _consumer_start(caller, body):
+    try:
+        d = _json_body(body)
+        url = _check_url(d.get("url") or "")
+    except ValueError as e:
+        return ("respond", 400, {"error": str(e)}, "")
+    reason = str(d.get("reason") or "Sign in")[:160]
+    with HANDOFF_LOCK:
+        busy = bool(_active()) and HANDOFF.get("caller") != caller  # someone else's handoff (the agent's, another app's)
+    if busy:
+        return ("respond", 409, {"error": "The owner is in another sign-in right now. Try again in a few minutes."}, "")
+    out = start_handoff(url=url, purpose="login", note=reason, replace=True)
+    HANDOFF["caller"] = caller
+    CONSUMER_SITES.setdefault(caller, set()).add(_site(url))
+    return ("respond", 200, {"url": out.get("handoff_url") or out.get("handoff_path"), "path": out.get("handoff_path"),
+                             "expires_in_s": out.get("expires_in_s"), "session_id": out.get("session_id")}, "")
+
+
+def _consumer_read(caller, body):
+    try:
+        d = _json_body(body)
+        url = _check_url(d.get("url") or "")
+    except ValueError as e:
+        return ("respond", 400, {"error": str(e)}, "")
+    site = _site(url)
+    if site not in CONSUMER_SITES.get(caller, ()):
+        return ("respond", 403, {"error": "Ask the owner to sign in to %s first (POST %shandoff)." % (site, CONSUMER)}, "")
+    try:
+        page = read_signed_in_page(url, scrolls=d.get("scrolls") or 0, wait_ms=d.get("wait_ms") or 1500)
+    except (RuntimeError, ValueError, OSError) as e:
+        return ("respond", 409, {"error": str(e)}, "")
+    return ("respond", 200, page, "")
+
+
+def _consumer(method, path, headers):
+    if any(k in PROXY_HEADERS or k.startswith(("x-forwarded-", "tailscale-user-")) or
+           k in ("origin", "cookie", "authorization", "sec-fetch-site", "x-wizard-origin") for k in headers):
+        return ("respond", 403, {"error": "only Wizard apps on this box, with their App Manager grant"}, "")
+    caller = _grant_caller(headers.get("x-wizard-grant", ""))
+    if not caller:
+        return ("respond", 401, {"error": "a Wizard app grant (X-Wizard-Grant) is required"}, "")
+    if path == CONSUMER + "handoff" and method == "GET":
+        h = HANDOFF if HANDOFF.get("caller") == caller else {}
+        return ("respond", 200, {"active": bool(h) and bool(_active()), "owner_opened": bool(h.get("opened_at")),
+                                 "owner_done": bool(h.get("owner_done")), "session_id": h.get("session_id")}, "")
+    if path == CONSUMER + "handoff" and method == "POST":
+        return ("body", lambda b: _consumer_start(caller, b))
+    if path == CONSUMER + "read" and method == "POST":
+        return ("body", lambda b: _consumer_read(caller, b))
+    return ("respond", 404, {"error": "not found"}, "")
+
+
 def route(method, target, headers):
-    """Handoff viewer under /handoff/, DevTools for direct callers only, everything else unchanged."""
+    """Handoff viewer under /handoff/, the apps' /consumer/v1/, DevTools for direct callers only, else unchanged."""
     path, _, query = target.partition("?")
+    if path.startswith(CONSUMER):
+        return _consumer(method, path, headers)
     if path == HANDOFF_PREFIX:
         return ("respond", 301, None, "Location: handoff/\r\n")
     if path.startswith(HANDOFF_PREFIX + "/"):

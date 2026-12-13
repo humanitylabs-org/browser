@@ -26,6 +26,8 @@ PORT = int(os.environ.get("APP_PORT", "18794"))
 BASE = "http://127.0.0.1:%d" % PORT
 IMAGE = os.environ.get("HANDOFF_IMAGE", "browser-handoff:local")
 GATEWAY = {"X-Forwarded-For": "100.64.0.9", "Tailscale-User-Login": "owner@example.com"}
+APP_KEY = "f" * 64  # the fixture grant Wizard Social would hold (its App Manager key for `uses: [browser]`)
+APP = {"X-Wizard-Grant": APP_KEY}
 
 FIXTURE = r'''
 import http.server
@@ -110,11 +112,18 @@ def main():
     global OVERRIDE
     tmp = tempfile.mkdtemp(prefix="browser-signin-qa-")
     OVERRIDE = os.path.join(tmp, "override.json")
+    import hashlib
+    grants = os.path.join(tmp, "grants.json")
+    with open(grants, "w") as f:
+        json.dump({"incoming": [{"from": "wizard-social", "sha256": hashlib.sha256(APP_KEY.encode()).hexdigest()}]}, f)
+    os.chmod(tmp, 0o755)
+    os.chmod(grants, 0o644)
     with open(OVERRIDE, "w") as f:
         json.dump({**({"networks": {"default": {"ipam": {"config": [{"subnet": os.environ["QA_SUBNET"]}]}}}}
                       if os.environ.get("QA_SUBNET") else {}),  # when Docker's address pools are used up
                    "services": {
             "browser-handoff": {"image": IMAGE},
+            "browser": {"volumes": [grants + ":/wizard/grants.json:ro"]},
             "fixture": {"image": "python:3.12-alpine@sha256:1b668429b3511ab407d8e00648891631b0b1a4d7e15e3ca70f38ab5b91ad4ab4",
                         "command": ["python", "-c", FIXTURE]},
             # Where the pinned Reader image cannot be pulled (a machine without ghcr access), a stand-in
@@ -170,6 +179,26 @@ def main():
         check("a second read gives the same three, no more", sorted({l["text"] for l in again.get("links", []) if l["text"].startswith("@")}) == handles, again)
         shared, _ = tool("read_page", {"url": "http://fixture:8000/following", "wait_ms": 500})
         check("the shared browser (read_page, Reader) never sees that session", "Sign in" in (shared.get("title") or ""), shared)
+
+        # The same, started by another Wizard app (Wizard Social's Connect screen) with its grant.
+        code, body = http("POST", "/consumer/v1/handoff", {"url": "http://fixture:8000/following", "reason": "Sign in"})
+        check("an app without its grant cannot start a sign-in", code == 401, (code, body))
+        code, body = http("POST", "/consumer/v1/handoff", {"url": "http://fixture:8000/following"}, headers=dict(GATEWAY, **APP))
+        check("nor through the owner's gateway", code == 403, (code, body))
+        code, body = http("POST", "/consumer/v1/handoff", {"url": "http://fixture:8000/following", "reason": "Sign in"}, headers=APP)
+        link = json.loads(body).get("url") or "" if code == 200 else ""
+        check("an app with its grant gets the owner's sign-in link", code == 200 and link.startswith("/browser/handoff/#"), (code, body))
+        app_token = link.split("#", 1)[-1]
+        code, body = http("GET", "/consumer/v1/handoff", headers=APP)
+        check("it sees the sign-in still open", json.loads(body).get("active") is True, body)
+        code, body = http("POST", "/handoff/done", headers=dict(GATEWAY, Cookie="browser_handoff=" + app_token))
+        code, body = http("GET", "/consumer/v1/handoff", headers=APP)
+        check("and then the owner's Done", json.loads(body).get("owner_done") is True, body)
+        code, body = http("POST", "/consumer/v1/read", {"url": "http://fixture:8000/following", "wait_ms": 500}, headers=APP)
+        names = sorted({l["text"] for l in json.loads(body).get("links", []) if l["text"].startswith("@")}) if code == 200 else []
+        check("the app reads the three accounts", names == ["@fixture_ada", "@fixture_bo", "@fixture_cy"], (code, body[:300]))
+        code, body = http("POST", "/consumer/v1/read", {"url": "http://browser-reader:8080/"}, headers=APP)
+        check("but no site it did not ask the owner to sign in to", code == 403, (code, body))
 
         for path in ("/json/version", "/json/list"):
             code, _ = http("GET", path, headers=GATEWAY)

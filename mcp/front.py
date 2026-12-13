@@ -27,8 +27,9 @@ MAX_BODY = 1 << 20
 TOOLS = {}
 REQUEST = contextvars.ContextVar("request", default={})  # headers of the current /mcp call
 # An app's tools.py may set ROUTE = fn(method, target, headers) to route a non-/mcp request itself.
-# It returns None (default pass-through), ("respond", code, obj, extra_headers) or
-# ("proxy", host, port, new_target, drop_header_names, add_header_lines).
+# It returns None (default pass-through), ("respond", code, obj, extra_headers),
+# ("proxy", host, port, new_target, drop_header_names, add_header_lines) or ("body", fn): fn(body bytes) then
+# returns one of the others. It runs in a worker thread, so it may block.
 ROUTE = None
 
 
@@ -200,7 +201,14 @@ async def handle(reader, writer):
     # answer a request that came through the owner's gateway. Everything else forwarded stays refused.
     if ROUTE and len(parts) >= 3 and path != MCP_PATH:
         try:
-            r = ROUTE(parts[0], parts[1], parsed_headers)
+            r = await asyncio.to_thread(ROUTE, parts[0], parts[1], parsed_headers)
+            if r and r[0] == "body":  # the route wants the request body (JSON APIs): read it, then let it answer
+                lengths = [v for k, v in parsed_headers.items() if k == "content-length"]
+                n = int(lengths[0]) if lengths and lengths[0].isdigit() else 0
+                if n > 65536 or parsed_headers.get("transfer-encoding"):
+                    r = ("respond", 413, {"error": "request too large"}, "")
+                else:
+                    r = await asyncio.to_thread(r[1], await reader.readexactly(n) if n else b"")
         except Exception as e:  # a routing bug must not take the proxy down
             r = ("respond", 502, {"error": "%s: %s" % (type(e).__name__, e)}, "")
     if forwarded and not r:
