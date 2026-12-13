@@ -1,5 +1,5 @@
-"""Wizard MCP front: serves this app's MCP tools at /mcp and passes every other request,
-byte for byte, to the app behind it (HTTP, streaming and WebSockets alike).
+"""Browser front: private MCP/CDP for agents and an explicit public Reader route allowlist.
+Reader HTML is served by a separate app-domain service; source pages are never proxied here.
 Stdlib only, so it runs on a stock python image with no build step.
 Generated from the app repo's mcp/ folder; edit there, then run mcp/inline.py."""
 import asyncio
@@ -13,6 +13,7 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
+import re
 
 APP = os.environ.get("WIZARD_APP", "app")
 VERSION = os.environ.get("APP_VERSION", "0")
@@ -39,11 +40,17 @@ def tool(name, description, props=None, required=()):
     return deco
 
 
+# Which Chromium a tool call talks to: the shared engine (default) or, for the owner's sign-in handoff,
+# the separate signed-in engine (tools.py sets this around those calls).
+ENGINE_HOST = contextvars.ContextVar("engine_host", default="")
+
+
 def up_addr():
+    host = ENGINE_HOST.get() or UP_HOST
     try:
-        return socket.gethostbyname(UP_HOST)
+        return socket.gethostbyname(host)
     except OSError:
-        return UP_HOST
+        return host
 
 
 def http(method, path, body=None, headers=None, timeout=60):
@@ -109,10 +116,8 @@ async def mcp(reader, writer, method, rest):
         if ":" in line:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
-    # Owner-facing routes must never expose agent tools, even when the reverse proxy
-    # is accidentally configured with a broad prefix. Internal agents call directly.
-    if any(k in ("forwarded", "via", "x-real-ip") or k.startswith(("x-forwarded-", "tailscale-user-")) for k in headers):
-        return await respond(writer, 403, {"error": "MCP is box-only"})
+    if any(k.startswith(("x-forwarded-", "tailscale-user-")) or k in ("forwarded", "via", "x-real-ip", "x-wizard-origin") for k in headers):
+        return await respond(writer, 403, {"error": "MCP is only available to agents on the private app network"})
     if MCP_TOKEN:
         import hmac
         if not hmac.compare_digest(headers.get("authorization", "").encode(), ("Bearer " + MCP_TOKEN).encode()):
@@ -162,23 +167,50 @@ async def handle(reader, writer):
     line, _, rest = head.partition(b"\r\n")
     parts = line.decode("latin-1").split(" ")
     path = parts[1].split("?", 1)[0] if len(parts) >= 3 else ""
-    if path == MCP_PATH:
-        return await mcp(reader, writer, parts[0], rest)
+    parsed_headers = {}
+    for item in rest.decode("latin-1").split("\r\n"):
+        if ":" in item:
+            k, v = item.split(":", 1)
+            parsed_headers[k.strip().lower()] = v.strip()
+    forwarded = any(k.startswith(("x-forwarded-", "tailscale-user-")) or k in ("forwarded", "via", "x-real-ip", "x-wizard-origin") for k in parsed_headers)
+    public_paths = {"/", "/reader", "/index.html", "/app.js", "/styles.css", "/wizard-ui.css", "/wizard-tokens.css", "/boot.js", "/health", "/api/reader", "/api/image"}
+    is_list = path == "/api/list" or bool(re.fullmatch(r"/api/list/[a-f0-9-]{36}", path))
+    if path in public_paths or is_list:
+        allowed = ("GET", "HEAD", "POST") if path == "/api/list" else (("PATCH", "DELETE") if is_list else ("GET", "HEAD"))
+        lengths = [v.split(":", 1)[1].strip() for v in rest.decode("latin-1").split("\r\n") if v.lower().startswith("content-length:")]
+        if len(lengths) > 1 or (lengths and not lengths[0].isdigit()):
+            return await respond(writer, 400, {"error": "invalid request length"})
+        n = int(lengths[0]) if lengths else 0
+        if parts[0] not in allowed or parsed_headers.get("upgrade") or parsed_headers.get("transfer-encoding") or (n and parts[0] in ("GET", "HEAD")):
+            return await respond(writer, 405, {"error": "method not supported"})
+        if n > 16384:
+            return await respond(writer, 413, {"error": "request too large"})
+        try:
+            ur, uw = await asyncio.open_connection(os.environ.get("READER_HOST", "browser-reader"), int(os.environ.get("READER_PORT", "8080")))
+        except OSError:
+            return await respond(writer, 502, {"error": "Reader is starting"})
+        req_lines = [l for l in head.decode("latin-1").split("\r\n") if l and not l.lower().startswith(("connection:", "keep-alive:"))]
+        uw.write(("\r\n".join(req_lines) + "\r\nConnection: close\r\n\r\n").encode("latin-1"))
+        await uw.drain()
+        return await relay_once(reader, writer, ur, uw, req_lines)
     host, port = UP_HOST, UP_PORT
     lines = head.decode("latin-1").split("\r\n")
-    if ROUTE and len(parts) >= 3:
-        headers = {}
-        for l in lines[1:]:
-            if ":" in l:
-                k, v = l.split(":", 1)
-                headers[k.strip().lower()] = v.strip()
+    r = None
+    # The app's own owner route (tools.py ROUTE, e.g. the sign-in handoff viewer) decides first; it alone may
+    # answer a request that came through the owner's gateway. Everything else forwarded stays refused.
+    if ROUTE and len(parts) >= 3 and path != MCP_PATH:
         try:
-            r = ROUTE(parts[0], parts[1], headers)
+            r = ROUTE(parts[0], parts[1], parsed_headers)
         except Exception as e:  # a routing bug must not take the proxy down
             r = ("respond", 502, {"error": "%s: %s" % (type(e).__name__, e)}, "")
-        if r and r[0] == "respond":
+    if forwarded and not r:
+        return await respond(writer, 403, {"error": "DevTools and MCP are private agent interfaces"})
+    if path == MCP_PATH:
+        return await mcp(reader, writer, parts[0], rest)
+    if r:
+        if r[0] == "respond":
             return await respond(writer, *r[1:])
-        if r and r[0] == "proxy":
+        if r[0] == "proxy":
             _, host, port, target, drop, add = r
             lines = ["%s %s %s" % (parts[0], target, parts[2])] + [
                 l for l in lines[1:] if l and l.split(":", 1)[0].strip().lower() not in drop] + list(add) + ["", ""]

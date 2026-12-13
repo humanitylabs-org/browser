@@ -2,11 +2,14 @@
 wizard: 0.2
 id: browser
 name: Browser
-type: service
+type: view
 category: system
 tags: [research, automation]
-version: 2.0.0
-summary: A shared Chrome for agents and apps; hands the live browser to you on your phone for CAPTCHAs, codes and logins.
+version: 155.0.8059.44
+summary: Read web pages inside Wizard, with a private Chrome for agent web tasks and a sign-in handoff to your phone.
+view:
+  path: /
+  port: 9222
 icon: icon.png
 license: WTFPL
 source: https://github.com/humanitylabs-org/browser
@@ -19,20 +22,12 @@ mcp:
   port: 9222
   transport: streamable-http
 skill: SKILL.md
-view:
-  path: /handoff/
-  port: 9222
-health: /handoff/health
 provides:
 - browser
 ---
 
 # Browser
 
-One shared Chromium for the whole Wizard. Agents use it through MCP; other apps (DeFleur Video) drive it with Puppeteer or Playwright over the Chrome DevTools Protocol at `http://browser:9222`, as before.
+A clean public-page Reader and metadata-only Reading list, with private Chrome tools for agent tasks.
 
-It runs headful on a virtual display, so it can be handed to a person. When a page needs a human (CAPTCHA, one-time code, login, consent, payment) the agent calls `start_handoff` and sends the owner a private link. The link opens this same live browser on a phone through a pinned noVNC 1.3.0 viewer with **Keyboard**, **Paste**, **Up** and **Down** controls. The owner finishes the step, says done, and the agent carries on with the same tabs, cookies and session.
-
-- The link carries a capability in its `#fragment`; it expires (default 15 minutes) and `end_handoff` revokes it.
-- The VNC stream exists only while a handoff is open, behind that capability.
-- DevTools has no password and stays box-only: requests that arrive through a reverse proxy (Tailscale Serve, the Wizard gateway) get 403; only `/handoff/` is meant for the owner's devices.
+For “add this to my reading list”, use this app's private MCP `reading_list_add` with `{"url":"<public URL>"}`, then verify it with `reading_list_list`. Resolve this installation's Browser MCP endpoint from the app registry. `SKILL.md` ships the exact JSON-RPC and private HTTP calls. Owner UI and agents use the same safe metadata path; article bodies and cookies are never saved. The portable named `reading-list` volume survives updates; WAM rewrites it to the app's backup-covered `volumes/reading-list` directory.

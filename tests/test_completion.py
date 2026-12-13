@@ -1,7 +1,7 @@
 """Owner Done is an authenticated completion signal, not browser shutdown."""
 import time
 import unittest
-from test_front import load_front
+from test_handoff_route import load_front
 
 class CompletionTests(unittest.TestCase):
     def setUp(self):

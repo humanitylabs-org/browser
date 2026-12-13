@@ -1,3 +1,24 @@
+def _reading_list(method="GET", data=None):
+    host = os.environ.get("READER_HOST", "browser-reader")
+    port = int(os.environ.get("READER_PORT", "8080"))
+    body = None if data is None else json.dumps(data).encode()
+    request = urllib.request.Request("http://%s:%d/api/list" % (host, port), data=body,
+                                     method=method, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.load(response)
+
+
+@tool("reading_list_add", "Save a public article to the owner's Reading list. Fetches fresh safe Reader metadata, deduplicates the canonical address and stores no article body or cookies.",
+      {"url": {"type": "string"}}, ["url"])
+def reading_list_add(url):
+    return _reading_list("POST", {"url": url})
+
+
+@tool("reading_list_list", "List the owner's saved article metadata, newest first, including read status. Does not fetch article bodies.")
+def reading_list_list():
+    return _reading_list()
+
+
 PAGE_TEXT_MAX = 100000
 
 
@@ -170,8 +191,28 @@ def _secret(n):
     return "".join(secrets.choice(_ALNUM) for _ in range(n))
 
 
+# The handoff runs in its own headful Chromium (browser-handoff), never in the shared engine Reader and
+# agents use, so an owner's signed-in session stays apart from everything else.
+HANDOFF_HOST = os.environ.get("HANDOFF_HOST", "").strip() or UP_HOST
+
+
+def _on_handoff(fn):
+    def call(*a, **k):
+        token = ENGINE_HOST.set(HANDOFF_HOST)
+        try:
+            return fn(*a, **k)
+        finally:
+            ENGINE_HOST.reset(token)
+    call.__name__ = fn.__name__
+    return call
+
+
 def _engine(method, path, obj=None, timeout=30):
-    url = "http://%s:%d%s" % (up_addr(), CONTROL_PORT, path)
+    token = ENGINE_HOST.set(HANDOFF_HOST)  # the control port lives on the handoff engine only
+    try:
+        url = "http://%s:%d%s" % (up_addr(), CONTROL_PORT, path)
+    finally:
+        ENGINE_HOST.reset(token)
     data = None if obj is None else json.dumps(obj).encode()
     req = urllib.request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"})
     try:
@@ -230,7 +271,7 @@ def _tab_summary(tab_id):
 
 
 @tool("start_handoff",
-      "Hand this live browser to the owner on their phone for a step only a human should do (CAPTCHA, one-time code, "
+      "Hand the signed-in browser (its own Chromium, apart from Reader and read_page) to the owner on their phone for a step only a human should do (CAPTCHA, one-time code, "
       "login, consent, payment, identity check). Optionally opens a URL first. Returns a private link to send the owner; "
       "the agent keeps the same tabs, cookies and session and resumes after the owner says done. Calling it again while a "
       "handoff is open returns the same link (pass replace=true for a fresh link).",
@@ -242,6 +283,7 @@ def _tab_summary(tab_id):
        "base_url": {"type": "string", "description": "Owner-reachable address of this Browser app (its view url, e.g. "
                                                      "https://box.tailnet.ts.net:8793); defaults to BROWSER_PUBLIC_URL"},
        "replace": {"type": "boolean", "description": "Revoke an open handoff and issue a new link"}})
+@_on_handoff
 def start_handoff(url=None, tab_id=None, purpose="other", note="", ttl_s=900, base_url=None, replace=False):
     purpose = purpose if purpose in PURPOSES else "other"
     ttl = max(60, min(int(ttl_s or 900), 3600))
@@ -294,6 +336,7 @@ def _owner_message(h):
 
 @tool("handoff_status",
       "Is a human handoff open, has the owner opened the link, how long until it expires, and which page the shared tab is on now.")
+@_on_handoff
 def handoff_status():
     h = HANDOFF
     engine_state = _engine("GET", "/session")
@@ -309,6 +352,7 @@ def handoff_status():
 
 @tool("end_handoff",
       "End the human handoff: revoke the link and stop the viewer. The browser, its tabs and the session stay as they are, so the agent resumes where the owner left off.")
+@_on_handoff
 def end_handoff():
     with HANDOFF_LOCK:
         had = bool(HANDOFF)
@@ -316,6 +360,40 @@ def end_handoff():
         HANDOFF.clear()
         r = _engine("DELETE", "/session")
     return {"ok": True, "ended": had or bool(r.get("stopped")), "tab": _tab_summary(tab) if tab else None}
+
+
+SIGNED_IN_LINKS_MAX = 2000
+
+
+@tool("read_signed_in_page",
+      "Read a page in the signed-in browser, where the owner signed in during a handoff (for example their own "
+      "Instagram, TikTok or Reddit following/subscriptions page). Read-only: it opens the page, optionally scrolls to "
+      "load more, and returns the title, visible text and links. It never clicks, types, follows, likes or posts.",
+      {"url": {"type": "string"},
+       "scrolls": {"type": "integer", "description": "Scroll to the bottom this many times to load more, 0-40 (default 0)"},
+       "wait_ms": {"type": "integer", "description": "Extra wait after load and after each scroll, max 10000 (default 1500)"}},
+      ["url"])
+@_on_handoff
+def read_signed_in_page(url, scrolls=0, wait_ms=1500):
+    h = _active()
+    if h and h.get("seen_at") and time.time() - h["seen_at"] < 60:
+        raise RuntimeError("the owner is using the signed-in browser right now; try again after they tap Done")
+    wait = max(0, min(int(wait_ms), 10000)) / 1000
+    scrolls = max(0, min(int(scrolls or 0), 40))
+
+    def get(ws):
+        for _ in range(scrolls):
+            ws.call("Runtime.evaluate", {"expression": "(document.scrollingElement||document.body).scrollTo(0, 1e9);"
+                                         "document.querySelectorAll('[role=dialog] *').forEach(e=>{if(e.scrollHeight>e.clientHeight+20)e.scrollTop=1e9})"})
+            time.sleep(wait)
+        r = ws.call("Runtime.evaluate", {"expression": "JSON.stringify({title: document.title, url: location.href, "
+                                         "text: document.body ? document.body.innerText : '', links: Array.from(document.links)"
+                                         ".slice(0, %d).map(a => ({href: a.href, text: (a.innerText || '').trim().slice(0, 120)}))})" % SIGNED_IN_LINKS_MAX,
+                                         "returnByValue": True})
+        d = json.loads(r.get("result", {}).get("value") or "{}")
+        d["text"] = (d.get("text") or "")[:PAGE_TEXT_MAX]
+        return d
+    return _with_page(url, get, width=500, height=900, wait_ms=wait_ms)
 
 
 def _cookie_token(headers):
@@ -361,12 +439,12 @@ def route(method, target, headers):
             if rest == "/websockify":
                 h["opened_at"] = h.get("opened_at") or time.time()
                 auth = base64.b64encode(("handoff:" + h["ws_secret"]).encode()).decode()
-                return ("proxy", UP_HOST, VNC_WS_PORT, "/websockify", ("cookie", "authorization"),
+                return ("proxy", HANDOFF_HOST, VNC_WS_PORT, "/websockify", ("cookie", "authorization"),
                         ["Authorization: Basic " + auth])
-            return ("proxy", UP_HOST, CONTROL_PORT, rest + ("?" + query if query else ""), ("cookie", "authorization"), [])
+            return ("proxy", HANDOFF_HOST, CONTROL_PORT, rest + ("?" + query if query else ""), ("cookie", "authorization"), [])
         if method not in ("GET", "HEAD"):
             return ("respond", 405, {"error": "the viewer is read-only"}, "Allow: GET, HEAD\r\n")
-        return ("proxy", UP_HOST, CONTROL_PORT, rest, ("cookie", "authorization"), [])
+        return ("proxy", HANDOFF_HOST, CONTROL_PORT, rest, ("cookie", "authorization"), [])
     # DevTools has no password. Other apps and the host call it directly; anything arriving through a
     # reverse proxy (Tailscale Serve, the Wizard gateway) is a remote client and gets no DevTools.
     if any(k in PROXY_HEADERS or k.startswith(("x-forwarded-", "tailscale-user-")) for k in headers):
