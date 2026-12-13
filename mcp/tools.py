@@ -300,6 +300,12 @@ def start_handoff(url=None, tab_id=None, purpose="other", note="", ttl_s=900, ba
         if url:
             tab = _devtools("/json/new?" + urllib.parse.quote(_check_url(url), safe=""), "PUT")
             tab_id = tab["id"]
+            old = HANDOFF.get("tab_id")
+            if old and old != tab_id:  # a new sign-in replaces the last one's tab, so the owner's tab strip stays short
+                try:
+                    _devtools("/json/close/" + old)
+                except Exception:
+                    pass
         elif tab_id:
             if not _tab_summary(tab_id):
                 raise ValueError("no open tab with id %s" % tab_id)
