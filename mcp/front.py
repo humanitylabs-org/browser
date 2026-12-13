@@ -26,6 +26,11 @@ MAX_HEAD = 65536
 MAX_BODY = 1 << 20
 TOOLS = {}
 REQUEST = contextvars.ContextVar("request", default={})  # headers of the current /mcp call
+# An app's tools.py may set ROUTE = fn(method, target, headers) to route a non-/mcp request itself.
+# It returns None (default pass-through), ("respond", code, obj, extra_headers),
+# ("proxy", host, port, new_target, drop_header_names, add_header_lines) or ("body", fn): fn(body bytes) then
+# returns one of the others. It runs in a worker thread, so it may block.
+ROUTE = None
 
 
 def tool(name, description, props=None, required=()):
@@ -36,11 +41,17 @@ def tool(name, description, props=None, required=()):
     return deco
 
 
+# Which Chromium a tool call talks to: the shared engine (default) or, for the owner's sign-in handoff,
+# the separate signed-in engine (tools.py sets this around those calls).
+ENGINE_HOST = contextvars.ContextVar("engine_host", default="")
+
+
 def up_addr():
+    host = ENGINE_HOST.get() or UP_HOST
     try:
-        return socket.gethostbyname(UP_HOST)
+        return socket.gethostbyname(host)
     except OSError:
-        return UP_HOST
+        return host
 
 
 def http(method, path, body=None, headers=None, timeout=60):
@@ -83,13 +94,15 @@ def rpc(msg):
     return {"jsonrpc": "2.0", "id": i, "result": r}
 
 
-REASONS = {200: "OK", 202: "Accepted", 400: "Bad Request", 404: "Not Found", 405: "Method Not Allowed",
-           401: "Unauthorized", 413: "Payload Too Large", 502: "Bad Gateway"}
+REASONS = {200: "OK", 202: "Accepted", 301: "Moved Permanently", 400: "Bad Request", 401: "Unauthorized",
+           403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 413: "Payload Too Large",
+           502: "Bad Gateway"}
 
 
 async def respond(writer, code, obj=None, extra=""):
     body = b"" if obj is None else json.dumps(obj).encode()
-    head = "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n%s\r\n" % (
+    head = ("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nCache-Control: no-store\r\n"
+            "Connection: close\r\n%s\r\n") % (
         code, REASONS.get(code, "OK"), len(body), extra)
     writer.write(head.encode() + body)
     try:
@@ -181,28 +194,52 @@ async def handle(reader, writer):
         uw.write(("\r\n".join(req_lines) + "\r\nConnection: close\r\n\r\n").encode("latin-1"))
         await uw.drain()
         return await relay_once(reader, writer, ur, uw, req_lines)
-    if forwarded:
+    host, port = UP_HOST, UP_PORT
+    lines = head.decode("latin-1").split("\r\n")
+    r = None
+    # The app's own owner route (tools.py ROUTE, e.g. the sign-in handoff viewer) decides first; it alone may
+    # answer a request that came through the owner's gateway. Everything else forwarded stays refused.
+    if ROUTE and len(parts) >= 3 and path != MCP_PATH:
+        try:
+            r = await asyncio.to_thread(ROUTE, parts[0], parts[1], parsed_headers)
+            if r and r[0] == "body":  # the route wants the request body (JSON APIs): read it, then let it answer
+                lengths = [v for k, v in parsed_headers.items() if k == "content-length"]
+                n = int(lengths[0]) if lengths and lengths[0].isdigit() else 0
+                if n > 65536 or parsed_headers.get("transfer-encoding"):
+                    r = ("respond", 413, {"error": "request too large"}, "")
+                else:
+                    r = await asyncio.to_thread(r[1], await reader.readexactly(n) if n else b"")
+        except Exception as e:  # a routing bug must not take the proxy down
+            r = ("respond", 502, {"error": "%s: %s" % (type(e).__name__, e)}, "")
+    if forwarded and not r:
         return await respond(writer, 403, {"error": "DevTools and MCP are private agent interfaces"})
     if path == MCP_PATH:
         return await mcp(reader, writer, parts[0], rest)
-    if not UP_HOST:
+    if r:
+        if r[0] == "respond":
+            return await respond(writer, *r[1:])
+        if r[0] == "proxy":
+            _, host, port, target, drop, add = r
+            lines = ["%s %s %s" % (parts[0], target, parts[2])] + [
+                l for l in lines[1:] if l and l.split(":", 1)[0].strip().lower() not in drop] + list(add) + ["", ""]
+            head = "\r\n".join(lines).encode("latin-1")
+    if not host:
         return await respond(writer, 404, {"error": "not found"})
     try:
-        ur, uw = await asyncio.open_connection(UP_HOST, UP_PORT)
+        ur, uw = await asyncio.open_connection(host, port)
     except OSError:
         return await respond(writer, 502, {"error": "%s is starting or not reachable" % APP})
     # One request per proxied connection (unless it is an upgrade such as a WebSocket), so a
     # later /mcp request can never ride an upstream keep-alive connection.
-    lines = head.decode("latin-1").split("\r\n")
-    if not any(l.lower().startswith("upgrade:") for l in lines):
-        lines = [l for l in lines if l and not l.lower().startswith(("connection:", "keep-alive:"))]
-        head = ("\r\n".join(lines) + "\r\nConnection: close\r\n\r\n").encode("latin-1")
-    uw.write(head)
-    await uw.drain()
     if any(l.lower().startswith("upgrade:") for l in lines):
+        uw.write(head)
+        await uw.drain()
         await asyncio.gather(pipe(reader, uw), pipe(ur, writer))
-    else:
-        await relay_once(reader, writer, ur, uw, lines)
+        return
+    lines = [l for l in lines if l and not l.lower().startswith(("connection:", "keep-alive:"))]
+    uw.write(("\r\n".join(lines) + "\r\nConnection: close\r\n\r\n").encode("latin-1"))
+    await uw.drain()
+    await relay_once(reader, writer, ur, uw, lines)
 
 
 def _length(lines):

@@ -61,6 +61,21 @@ class FrontTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(b' 403 ', await self.request(path, headers='X-Forwarded-For: 100.64.1.1\r\n'))
         self.assertEqual(len(self.calls), 3)
 
+    async def test_owner_route_answers_forwarded_handoff_only(self):
+        seen = []
+
+        def route(method, target, headers):
+            seen.append(target)
+            if target.startswith('/handoff/'):
+                return ('respond', 200, {'handoff': True}, '')
+            return None
+        with patch.object(front, 'ROUTE', route):
+            self.assertIn(b'"handoff": true', await self.request('/handoff/state', headers='X-Forwarded-For: 100.64.1.1\r\n'))
+            for path in ('/json/version', '/devtools/browser/test'):
+                self.assertIn(b' 403 ', await self.request(path, headers='X-Forwarded-For: 100.64.1.1\r\n'))
+            self.assertIn(b' 403 ', await self.request('/mcp', method='POST', headers='X-Forwarded-For: 100.64.1.1\r\n'))
+        self.assertNotIn('/mcp', seen)  # the app route never sees MCP
+
     async def test_all_proxy_identity_headers_refuse_mcp_and_devtools(self):
         for header in ('X-Forwarded-Surprise: value', 'Tailscale-User-Login: owner', 'Tailscale-User-Custom: value', 'Forwarded: for=100.64.1.1', 'Via: 1.1 proxy'):
             for path in ('/mcp', '/json/version', '/devtools/browser/test'):
