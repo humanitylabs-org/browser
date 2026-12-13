@@ -924,7 +924,7 @@ services:
   # The owner's sign-in handoff: its own headful Chromium on a virtual display (engine/, viewer/), apart from
   # browser-engine so Reader and read_page never see a signed-in session. VNC runs only while a handoff is open.
   browser-handoff:
-    image: ghcr.io/humanitylabs-org/browser-handoff:PENDING
+    image: ghcr.io/humanitylabs-org/browser-handoff:sha-a81af0f2b736ed9e48461044abf32c89daa03472@sha256:0732aa8d24d51a91fb4099553e02d75f284daf93e5da04c83d43fbe19bc7415c
     user: 1000:1000
     read_only: true
     init: true
