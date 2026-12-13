@@ -14,7 +14,7 @@ services:
     mem_limit: 256m
     environment:
       WIZARD_APP: browser
-      APP_VERSION: 155.0.8059.44
+      APP_VERSION: 155.0.8059.45
       FRONT_PORT: '9222'
       UPSTREAM_HOST: browser-engine
       UPSTREAM_PORT: '9222'
