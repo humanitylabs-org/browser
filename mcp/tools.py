@@ -377,26 +377,41 @@ SIGNED_IN_LINKS_MAX = 2000
       "load more, and returns the title, visible text and links. It never clicks, types, follows, likes or posts.",
       {"url": {"type": "string"},
        "scrolls": {"type": "integer", "description": "Scroll to the bottom this many times to load more, 0-40 (default 0)"},
-       "wait_ms": {"type": "integer", "description": "Extra wait after load and after each scroll, max 10000 (default 1500)"}},
+       "wait_ms": {"type": "integer", "description": "Extra wait after load and after each scroll, max 10000 (default 1500)"},
+       "collect": {"type": "boolean", "description": "Scroll one screen per step and keep the links seen at every step, for lists "
+                   "that drop rows scrolled out of view (X's following list and timelines). Default false"}},
       ["url"])
 @_on_handoff
-def read_signed_in_page(url, scrolls=0, wait_ms=1500):
+def read_signed_in_page(url, scrolls=0, wait_ms=1500, collect=False):
     h = _active()
     if h and h.get("seen_at") and time.time() - h["seen_at"] < 60:
         raise RuntimeError("the owner is using the signed-in browser right now; try again after they tap Done")
     wait = max(0, min(int(wait_ms), 10000)) / 1000
     scrolls = max(0, min(int(scrolls or 0), 40))
 
-    def get(ws):
-        for _ in range(scrolls):
-            ws.call("Runtime.evaluate", {"expression": "(document.scrollingElement||document.body).scrollTo(0, 1e9);"
-                                         "document.querySelectorAll('[role=dialog] *').forEach(e=>{if(e.scrollHeight>e.clientHeight+20)e.scrollTop=1e9})"})
-            time.sleep(wait)
+    def snapshot(ws):
         r = ws.call("Runtime.evaluate", {"expression": "JSON.stringify({title: document.title, url: location.href, "
                                          "text: document.body ? document.body.innerText : '', links: Array.from(document.links)"
                                          ".slice(0, %d).map(a => ({href: a.href, text: (a.innerText || '').trim().slice(0, 120)}))})" % SIGNED_IN_LINKS_MAX,
                                          "returnByValue": True})
-        d = json.loads(r.get("result", {}).get("value") or "{}")
+        return json.loads(r.get("result", {}).get("value") or "{}")
+
+    def get(ws):
+        seen = {}  # collect: every link seen on the way down, in page order (a virtual list keeps only the rows in view)
+        for _ in range(scrolls):
+            if collect:
+                for link in snapshot(ws).get("links") or []:
+                    seen.setdefault(link.get("href"), link)
+                ws.call("Runtime.evaluate", {"expression": "(document.scrollingElement||document.body).scrollBy(0, Math.round(innerHeight*0.8))"})
+            else:
+                ws.call("Runtime.evaluate", {"expression": "(document.scrollingElement||document.body).scrollTo(0, 1e9);"
+                                             "document.querySelectorAll('[role=dialog] *').forEach(e=>{if(e.scrollHeight>e.clientHeight+20)e.scrollTop=1e9})"})
+            time.sleep(wait)
+        d = snapshot(ws)
+        if collect:
+            for link in d.get("links") or []:
+                seen.setdefault(link.get("href"), link)
+            d["links"] = list(seen.values())[:SIGNED_IN_LINKS_MAX]
         d["text"] = (d.get("text") or "")[:PAGE_TEXT_MAX]
         return d
     return _with_page(url, get, width=500, height=900, wait_ms=wait_ms)
@@ -483,7 +498,8 @@ def _consumer_read(caller, body):
     if site not in CONSUMER_SITES.get(caller, ()):
         return ("respond", 403, {"error": "Ask the owner to sign in to %s first (POST %shandoff)." % (site, CONSUMER)}, "")
     try:
-        page = read_signed_in_page(url, scrolls=d.get("scrolls") or 0, wait_ms=d.get("wait_ms") or 1500)
+        page = read_signed_in_page(url, scrolls=d.get("scrolls") or 0, wait_ms=d.get("wait_ms") or 1500,
+                                  collect=d.get("collect") is True)
     except (RuntimeError, ValueError, OSError) as e:
         return ("respond", 409, {"error": str(e)}, "")
     return ("respond", 200, page, "")
