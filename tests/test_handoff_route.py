@@ -74,10 +74,38 @@ class RouteTests(unittest.TestCase):
         start = f["ROUTE"]("POST", "/consumer/v1/handoff", {"x-wizard-grant": "k" * 64})[1]
         r = start(b'{"url": "https://www.instagram.com/accounts/login/", "reason": "Sign in to Instagram"}')
         self.assertEqual((r[1], r[2]["url"]), (200, "/browser/handoff/#t"))
-        f["read_signed_in_page"] = lambda url, **k: {"url": url, "links": []}
+        f["read_signed_in_page"] = lambda url, **k: {"url": url, "links": [], "asked": k}
         self.assertEqual(read(b'{"url": "https://www.instagram.com/me/following/"}')[1], 200)
+        self.assertIs(read(b'{"url": "https://www.instagram.com/me/following/", "collect": true}')[2]["asked"]["collect"], True)
+        self.assertIs(read(b'{"url": "https://www.instagram.com/me/following/"}')[2]["asked"]["collect"], False)
         self.assertEqual(read(b'{"url": "https://mail.example.com/"}')[1], 403)
         self.assertEqual(read(b'{"url": "file:///etc/passwd"}')[1], 400)
+
+    def test_collect_keeps_links_a_virtual_list_dropped_while_scrolling(self):
+        # X's following list keeps only the rows in view (wizard-social#40): collect reads the links at every step.
+        f = self.f
+        f["HANDOFF"].clear()
+        rows = [["https://x.com/a", "https://x.com/b"], ["https://x.com/b", "https://x.com/c"], ["https://x.com/d"]]
+        calls = []
+
+        class WS:
+            step = 0
+
+            def call(self, method, params):
+                expr = params["expression"]
+                calls.append(expr)
+                if "scrollBy" in expr:
+                    WS.step = min(WS.step + 1, len(rows) - 1)
+                    return {}
+                links = [{"href": h, "text": h[-1]} for h in rows[WS.step]]
+                return {"result": {"value": f["json"].dumps({"title": "Following", "url": "u", "text": "t", "links": links})}}
+        f["_with_page"] = lambda url, fn, **k: fn(WS())
+        page = f["read_signed_in_page"]("https://x.com/me/following", scrolls=2, wait_ms=0, collect=True)
+        self.assertEqual([l["href"] for l in page["links"]], ["https://x.com/a", "https://x.com/b", "https://x.com/c", "https://x.com/d"])
+        WS.step = 0
+        page = f["read_signed_in_page"]("https://x.com/me/following", scrolls=2, wait_ms=0)  # default: as before
+        self.assertEqual([l["href"] for l in page["links"]], ["https://x.com/a", "https://x.com/b"])
+        self.assertTrue(any("scrollTo(0, 1e9)" in c for c in calls))
 
     def test_an_app_waits_while_someone_else_hands_off(self):
         f = self.f  # setUp opened an agent's handoff here

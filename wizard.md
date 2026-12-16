@@ -5,7 +5,7 @@ name: Browser
 type: view
 category: system
 tags: [research, automation]
-version: 155.0.8059.45
+version: 155.0.8059.46
 summary: Read web pages inside Wizard, with a private Chrome for agent web tasks and a sign-in handoff to your phone.
 view:
   path: /
